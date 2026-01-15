@@ -22,6 +22,14 @@ import pandas as pd
 import pyarrow as pa
 from datetime import datetime
 
+try:
+    import psycopg2
+    from psycopg2.extras import execute_values
+    PSYCOPG2_AVAILABLE = True
+except ImportError:
+    PSYCOPG2_AVAILABLE = False
+    print("Warning: psycopg2 not available. Metrics will not be saved to PostgreSQL.")
+
 
 def load_model_from_hdfs(hdfs_url: str, models_path: str, model_version: str = None):
     """Load ML model from HDFS."""
@@ -116,9 +124,13 @@ def load_metrics_from_hdfs(hdfs_url: str, metrics_path: str, model_version: str)
 
 
 def save_metrics_to_postgres(spark, metrics, postgres_url, postgres_user, postgres_password):
-    """Save metrics to PostgreSQL using Spark JDBC."""
+    """Save metrics to PostgreSQL using direct psycopg2 connection (bypasses Spark serialization)."""
     if metrics is None:
         print("No metrics to save")
+        return
+    
+    if not PSYCOPG2_AVAILABLE:
+        print("Warning: psycopg2 not available. Cannot save metrics to PostgreSQL.")
         return
     
     try:
@@ -128,39 +140,110 @@ def save_metrics_to_postgres(spark, metrics, postgres_url, postgres_user, postgr
         else:
             training_date = training_date_str
         
-        metrics_row = Row(
-            model_id=metrics.get('model_id'),
-            training_date=training_date,
-            r2_score=float(metrics.get('r2_score', 0)),
-            rmse=float(metrics.get('rmse', 0)),
-            mae=float(metrics.get('mae', 0)),
-            train_r2=float(metrics.get('train_r2')) if metrics.get('train_r2') is not None else None,
-            train_rmse=float(metrics.get('train_rmse')) if metrics.get('train_rmse') is not None else None,
-            train_mae=float(metrics.get('train_mae')) if metrics.get('train_mae') is not None else None,
-            cross_val_mean=float(metrics.get('cross_val_mean')) if metrics.get('cross_val_mean') is not None else None,
-            cross_val_std=float(metrics.get('cross_val_std')) if metrics.get('cross_val_std') is not None else None,
-            feature_importance=json.dumps(metrics.get('feature_importance', {})),
-            hyperparameters=json.dumps(metrics.get('hyperparameters', {})),
-            num_features=int(metrics.get('num_features', 0)) if metrics.get('num_features') is not None else None,
-            num_samples_train=int(metrics.get('num_samples_train', 0)) if metrics.get('num_samples_train') is not None else None,
-            num_samples_test=int(metrics.get('num_samples_test', 0)) if metrics.get('num_samples_test') is not None else None
+        jdbc_url = postgres_url.replace('jdbc:postgresql://', '')
+        if '/' in jdbc_url:
+            host_port, db_name = jdbc_url.split('/', 1)
+            if ':' in host_port:
+                host, port = host_port.split(':')
+                port = int(port)
+            else:
+                host = host_port
+                port = 5432
+        else:
+            host = jdbc_url.split(':')[0] if ':' in jdbc_url else jdbc_url
+            port = int(jdbc_url.split(':')[1]) if ':' in jdbc_url else 5432
+            db_name = 'groundwater'
+        
+        conn = psycopg2.connect(
+            host=host,
+            port=port,
+            database=db_name,
+            user=postgres_user,
+            password=postgres_password
         )
         
-        df_metrics = spark.createDataFrame([metrics_row])
+        cur = conn.cursor()
         
-        df_metrics.write \
-            .format("jdbc") \
-            .option("url", postgres_url) \
-            .option("dbtable", "model_metrics") \
-            .option("user", postgres_user) \
-            .option("password", postgres_password) \
-            .option("driver", "org.postgresql.Driver") \
-            .mode("append") \
-            .save()
+        insert_sql = """
+            INSERT INTO model_metrics (
+                model_id, training_date, r2_score, rmse, mae,
+                train_r2, train_rmse, train_mae,
+                cross_val_mean, cross_val_std,
+                feature_importance, hyperparameters,
+                num_features, num_samples_train, num_samples_test
+            ) VALUES (
+                %s, %s, %s, %s, %s,
+                %s, %s, %s,
+                %s, %s,
+                %s::jsonb, %s::jsonb,
+                %s, %s, %s
+            )
+            ON CONFLICT (model_id) DO UPDATE SET
+                training_date = EXCLUDED.training_date,
+                r2_score = EXCLUDED.r2_score,
+                rmse = EXCLUDED.rmse,
+                mae = EXCLUDED.mae,
+                train_r2 = EXCLUDED.train_r2,
+                train_rmse = EXCLUDED.train_rmse,
+                train_mae = EXCLUDED.train_mae,
+                cross_val_mean = EXCLUDED.cross_val_mean,
+                cross_val_std = EXCLUDED.cross_val_std,
+                feature_importance = EXCLUDED.feature_importance,
+                hyperparameters = EXCLUDED.hyperparameters,
+                num_features = EXCLUDED.num_features,
+                num_samples_train = EXCLUDED.num_samples_train,
+                num_samples_test = EXCLUDED.num_samples_test,
+                created_at = CURRENT_TIMESTAMP
+        """
+        
+        cur.execute(insert_sql, (
+            metrics.get('model_id'),
+            training_date,
+            float(metrics.get('r2_score', 0)),
+            float(metrics.get('rmse', 0)),
+            float(metrics.get('mae', 0)),
+            float(metrics.get('train_r2')) if metrics.get('train_r2') is not None else None,
+            float(metrics.get('train_rmse')) if metrics.get('train_rmse') is not None else None,
+            float(metrics.get('train_mae')) if metrics.get('train_mae') is not None else None,
+            float(metrics.get('cross_val_mean')) if metrics.get('cross_val_mean') is not None else None,
+            float(metrics.get('cross_val_std')) if metrics.get('cross_val_std') is not None else None,
+            json.dumps(metrics.get('feature_importance', {})),
+            json.dumps(metrics.get('hyperparameters', {})),
+            int(metrics.get('num_features', 0)) if metrics.get('num_features') is not None else None,
+            int(metrics.get('num_samples_train', 0)) if metrics.get('num_samples_train') is not None else None,
+            int(metrics.get('num_samples_test', 0)) if metrics.get('num_samples_test') is not None else None
+        ))
+        
+        conn.commit()
+        cur.close()
+        conn.close()
+        
         print(f"Saved metrics to PostgreSQL: {metrics.get('model_id')}")
     except Exception as e:
         error_str = str(e).lower()
-        if "duplicate key" in error_str or "unique constraint" in error_str:
+        conn_exists = 'conn' in locals()
+        
+        if conn_exists:
+            try:
+                conn.rollback()
+                if 'cur' in locals():
+                    cur.close()
+                conn.close()
+            except:
+                pass
+        
+        is_duplicate = False
+        if PSYCOPG2_AVAILABLE:
+            try:
+                if isinstance(e, psycopg2.IntegrityError):
+                    is_duplicate = True
+            except:
+                pass
+        
+        if not is_duplicate and ("duplicate key" in error_str or "unique constraint" in error_str):
+            is_duplicate = True
+        
+        if is_duplicate:
             print(f"Note: Metrics for {metrics.get('model_id')} already exist in PostgreSQL (skipping)")
         else:
             print(f"Warning: Could not save metrics to PostgreSQL: {e}")
